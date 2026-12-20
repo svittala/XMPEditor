@@ -214,3 +214,76 @@ The embedding model and DB path can be overridden with `XMP_SEARCH_EMBED_MODEL`
 and `XMP_SEARCH_DB` (see `search/search_core.py`). Changing the embedding model
 requires rebuilding the index with `--rebuild`. Note the culling helper's `qwen2.5vl:7b` is a vision
 model; RAG chat uses a text model (`llama3.1` by default).
+
+## Portfolio culling & Top-20 curation workflow
+
+Alongside the existing `culling_helper_gemini.py` / `system_prompt_gemini.txt`
+workflow (left untouched for general culling), this repo includes a separate
+two-stage pipeline for building a cohesive **Top-20 portfolio** with a
+**title, theme statement, and sequence order**.
+
+| File | Role |
+|---|---|
+| `portfoliohelper_prompt.txt` | Batch evaluation prompt that keeps all culling/Lightroom fields and adds ranking (`portfolio_score` 1–100, `portfolio_tier`, `impact_score`, `edit_effort`), cohesion (`mood`, `lighting`, `palette`, `themes`), framing (`subject_scale`, `orientation`), deduplication (`scene_key`), and `standout_reason`. |
+| `portfolio_helper.py` | Batch vision scanner (copy of `culling_helper_gemini.py` with `.env` loading and enforced JSON output). Writes both `.md` (compatible with `apply_culling_report_gemini.py`) and companion `.json` per batch. |
+| `curate_portfolio.py` | Post-processing curator. Reads all batch `.json` files, deduplicates by `scene_key`, shortlists the top candidates, and makes **one text-only Gemini call** (no images re-sent) to select the Top N, propose a title/theme (+ alternatives), sequence the set with roles, and output a Markdown editing checklist + JSON. |
+
+### Setup
+
+Install the Gemini dependencies and set `GEMINI_API_KEY` (in your shell or in a
+`.env` file in the repo root):
+
+```powershell
+.\.venv\Scripts\pip install google-genai pillow python-dotenv
+```
+
+### Step 1 — Batch evaluate images
+
+Processes images in batches of 10 (resized to max 1024 px long edge to save
+tokens) and writes `portfolio_report_gemini_YYYY-MM-DD_batch_N.md` and `.json`
+into the image folder:
+
+```powershell
+.\.venv\Scripts\python portfolio_helper.py "G:\path\to\photos"
+```
+
+Optional flags: `--prompt-file` (`-p`), `--model` (`-m`, default
+`gemini-4-carbon`), `--batch-size` (`-b`, default `10`).
+
+### Step 2 — Curate the Top 20, Title & Theme
+
+Reads every `portfolio_report_gemini_*_batch_*.json` file in the folder, merges
+duplicate filenames, collapses similar `scene_key` shots, and asks Gemini (text
+only) to pick and sequence the final portfolio:
+
+```powershell
+# Preview the ranked/deduplicated shortlist with no API call
+.\.venv\Scripts\python curate_portfolio.py "G:\path\to\photos" --dry-run
+
+# Curate Top 20 (writes portfolio_curation_YYYY-MM-DD.md and .json)
+.\.venv\Scripts\python curate_portfolio.py "G:\path\to\photos"
+
+# Optional direction hint or custom model (defaults to gemini-3.8-flash)
+.\.venv\Scripts\python curate_portfolio.py "G:\path\to\photos" `
+  --top-n 20 --shortlist 60 `
+  --theme-hint "quiet moody autumn" `
+  --model gemini-3.8-flash
+```
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--pattern` | `portfolio_report_gemini_*_batch_*.json` | Glob pattern for input batch JSON files |
+| `--top-n`, `-n` | `20` | Number of images to select for the portfolio |
+| `--shortlist`, `-s` | `60` | Max deduplicated candidates sent to the curator LLM |
+| `--theme-hint` | — | Optional thematic/stylistic guidance string |
+| `--model`, `-m` | `gemini-3.8-flash` | Gemini model used for text-only curation |
+| `--output`, `-o` | `<folder>/portfolio_curation_<date>` | Base path (or `.md`/`.json` path) for outputs |
+| `--no-dedupe` | off | Keep multiple shots with the same `scene_key` |
+| `--dry-run` | off | Print the shortlist and stats without calling Gemini |
+
+The generated `portfolio_curation_*.md` includes the **Portfolio Title**,
+**Subtitle**, **Theme Statement**, **Visual Profile**, **Funnel Summary**,
+**Top-N Sequence table** (with roles: `Opener`, `Anchor`, `Supporting`,
+`Detail`, `Breather`, `Closer`), a full **Editing Checklist** with each image's
+Lightroom slider targets, **Alternates**, and **Alternative Title & Theme
+Directions**.
